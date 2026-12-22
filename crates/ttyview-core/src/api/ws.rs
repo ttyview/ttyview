@@ -799,6 +799,22 @@ fn preview_keys(keys: &str, max: usize) -> String {
     out
 }
 
+/// Longest prefix of `text` that is at most `max` bytes and ends on a character
+/// boundary. Always at least one character, so a caller's loop makes progress.
+fn char_prefix(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end == 0 {
+        end = text.chars().next().map_or(0, char::len_utf8);
+    }
+    &text[..end]
+}
+
 fn send_keys_chunked(socket: Option<&str>, pane: &str, keys: &str) -> anyhow::Result<()> {
     // Old clients (and pins persisted from a daemon hit by the tmux <= 3.3
     // tab-mangling bug — released mobile-cc v0.1.x/v0.2.0) may hand us
@@ -818,18 +834,10 @@ fn send_keys_chunked(socket: Option<&str>, pane: &str, keys: &str) -> anyhow::Re
     // we keep that path for non-trailing CR — only the LAST one is
     // promoted to a real Enter key event.
     let send_text = |chunk: &str| -> anyhow::Result<()> {
-        if chunk.is_empty() { return Ok(()); }
         const CHUNK: usize = 8 * 1024;
-        let mut i = 0;
-        let bytes = chunk.as_bytes();
-        while i < bytes.len() {
-            let end = (i + CHUNK).min(bytes.len());
-            let mut split = end;
-            while split > i && (bytes[split - 1] & 0xc0) == 0x80 {
-                split -= 1;
-            }
-            if split == i { split = end; }
-            let part = std::str::from_utf8(&bytes[i..split]).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut rest = chunk;
+        while !rest.is_empty() {
+            let part = char_prefix(rest, CHUNK);
             let mut cmd = std::process::Command::new("tmux");
             if let Some(s) = socket { cmd.arg("-L").arg(s); }
             let output = cmd.args(["send-keys", "-l", "-t", pane, part]).output()?;
@@ -837,7 +845,7 @@ fn send_keys_chunked(socket: Option<&str>, pane: &str, keys: &str) -> anyhow::Re
                 anyhow::bail!("tmux send-keys -l failed: {}",
                     String::from_utf8_lossy(&output.stderr));
             }
-            i = split;
+            rest = &rest[part.len()..];
         }
         Ok(())
     };
@@ -865,6 +873,70 @@ fn send_keys_chunked(socket: Option<&str>, pane: &str, keys: &str) -> anyhow::Re
         send_text(keys)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod send_keys_tests {
+    use super::*;
+
+    fn chunks(text: &str, max: usize) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut rest = text;
+        while !rest.is_empty() {
+            let part = char_prefix(rest, max);
+            out.push(part);
+            rest = &rest[part.len()..];
+        }
+        out
+    }
+
+    // mobile-cc issue #4: text ending in a multibyte character lost its last
+    // bytes and the whole send failed with "incomplete utf-8 byte sequence".
+    #[test]
+    fn short_text_is_one_whole_chunk() {
+        for s in ["hi", "你好", "hello你好", "你好。", "😀", "שלום", "é", "你好 "] {
+            assert_eq!(chunks(s, 8192), vec![s]);
+        }
+    }
+
+    #[test]
+    fn long_text_splits_between_characters() {
+        for max in [1, 2, 3, 4, 5, 7] {
+            for s in ["a你b好😀", "😀😀", "שלום עולם", "plain ascii"] {
+                let parts = chunks(s, max);
+                assert_eq!(parts.concat(), s);
+                assert!(parts.iter().all(|p| p.len() <= max || p.chars().count() == 1));
+            }
+        }
+        let s = format!("{}你好", "a".repeat(8191));
+        assert_eq!(chunks(&s, 8192), vec!["a".repeat(8191).as_str(), "你好"]);
+    }
+
+    /// Real tmux on a private socket. Skipped where tmux isn't installed.
+    #[test]
+    fn multibyte_text_reaches_the_pane() {
+        let socket = format!("ttyview-utf8-test-{}", std::process::id());
+        let tmux = |args: &[&str]| {
+            std::process::Command::new("tmux")
+                .args(["-u", "-L", &socket, "-f", "/dev/null"])
+                .args(args)
+                .output()
+        };
+        match tmux(&["new-session", "-d", "-x", "80", "-y", "24", "-P", "-F", "#{pane_id}", "cat"]) {
+            Ok(o) if o.status.success() => {
+                let pane = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                let sent = send_keys_chunked(Some(&socket), &pane, "hello你好😀\r");
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let screen = tmux(&["capture-pane", "-p", "-t", &pane]);
+                let _ = tmux(&["kill-server"]);
+                sent.unwrap();
+                let screen = String::from_utf8_lossy(&screen.unwrap().stdout).to_string();
+                // Once as typed, once echoed back by cat after Enter.
+                assert_eq!(screen.matches("hello你好😀").count(), 2, "{screen}");
+            }
+            _ => eprintln!("tmux not available, skipped"),
+        }
+    }
 }
 
 #[cfg(test)]
